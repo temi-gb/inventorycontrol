@@ -14,6 +14,9 @@ from reporting.models import StockLevel, StockMovement
 from suppliers.models import Supplier
 from warehouses.models import Warehouse
 
+from datetime import timedelta
+from django.utils import timezone
+
 
 def client_as(role=None, username="x"):
     user = User.objects.create_user(username, password="p")
@@ -396,3 +399,62 @@ def test_cannot_place_empty_order(world):
     po = PurchaseOrder.objects.create(supplier=Supplier.objects.get(), warehouse=Warehouse.objects.get(code="W1"))
     with pytest.raises(StoreError):
         po_services.place_order(po)
+
+# A count is started, the shelf is counted at base+60 min, and posted now. One stock movement happens mid-count.
+#  A: +20 delivery at base+30  (before the shelf is counted) -> shelf holds 100, counted 100, final 100
+#  B: +20 delivery at base+120 (after the shelf is counted)  -> shelf held 80,  counted 80,  final 100
+#  C: -10 shipment at base+120 (after the shelf is counted)  -> shelf held 80,  counted 80,  final 70
+@pytest.mark.parametrize("event, event_minute, counted, expected", [
+    (+20, 30, 100, 100),   # A
+    (+20, 120, 80, 100),   # B
+    (-10, 120, 80, 70),    # C
+])
+def test_count_with_stock_moving(manager, world, event, event_minute, counted, expected):
+    base = timezone.now() - timedelta(hours=3)
+
+    def pin(minute):  # stamp the newest movement at base + minute
+        newest = StockMovement.objects.order_by("-id").first()
+        StockMovement.objects.filter(pk=newest.pk).update(created=base + timedelta(minutes=minute))
+
+    services.adjust_stock("A", "W1", 80, "opening", user="t")
+    pin(-60)
+
+    r = manager.post("/api/stock/counts/", {"warehouse": "W1"}, format="json")
+    assert r.status_code == 201, r.content          # fails today: the endpoint doesn't exist (404)
+    count_id = r.json()["id"]
+    from reporting.models import StockCount          # model doesn't exist until Phase 3
+    StockCount.objects.filter(pk=count_id).update(started=base)
+
+    services.adjust_stock("A", "W1", event, "mid-count", user="t")   # same function purchase receiving uses
+    pin(event_minute)
+
+    line = {"sku": "A", "quantity": counted, "counted_at": (base + timedelta(minutes=60)).isoformat()}
+    r = manager.post(f"/api/stock/counts/{count_id}/post/", {"lines": [line]}, format="json")
+    assert r.status_code == 200, r.content
+
+    assert StockLevel.objects.get(item__code="A", warehouse__code="W1").quantity == expected
+    assert StockMovement.objects.filter(reason="mid-count").count() == 1       # the movement appears exactly once
+    assert not StockMovement.objects.filter(reason__startswith="stocktake").exists()  # nothing to correct
+
+
+def test_count_that_would_go_negative_is_rejected(manager, world):
+    base = timezone.now() - timedelta(hours=3)
+
+    def pin(minute):
+        newest = StockMovement.objects.order_by("-id").first()
+        StockMovement.objects.filter(pk=newest.pk).update(created=base + timedelta(minutes=minute))
+
+    from reporting.models import StockCount, StockCountLine
+
+    services.adjust_stock("A", "W1", 80, "opening", user="t")
+    pin(-60)
+    count_id = manager.post("/api/stock/counts/", {"warehouse": "W1"}, format="json").json()["id"]
+    StockCount.objects.filter(pk=count_id).update(started=base)
+    services.adjust_stock("A", "W1", -70, "shipped", user="t")   # 70 leave after the shelf was counted
+    pin(120)
+
+    line = {"sku": "A", "quantity": 0, "counted_at": (base + timedelta(minutes=60)).isoformat()}
+    r = manager.post(f"/api/stock/counts/{count_id}/post/", {"lines": [line]}, format="json")
+    assert r.status_code == 400 and "Insufficient stock" in r.json()["detail"]
+    assert StockLevel.objects.get(item__code="A", warehouse__code="W1").quantity == 10   # nothing changed
+    assert not StockCountLine.objects.exists()                                         # rolled back
