@@ -3,11 +3,12 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Sum
+from django.utils import timezone
 
 from control.exceptions import StoreError
 from items.models import Item
 from items.store import api as item_api
-from reporting.models import StockLevel, StockMovement
+from reporting.models import StockCount, StockCountLine, StockLevel, StockMovement
 from purchasing.models import PurchaseOrder, PurchaseOrderLine
 from suppliers.store import api as supplier_api
 from warehouses.models import Warehouse
@@ -73,6 +74,45 @@ def transfer_stock(sku, from_warehouse, to_warehouse, quantity, user=""):
     source, target = _lookup(Warehouse, from_warehouse), _lookup(Warehouse, to_warehouse)
     _apply(item, source, -quantity, f"transfer to {target.code}", user)
     _apply(item, target, quantity, f"transfer from {source.code}", user)
+
+
+@transaction.atomic
+def start_count(warehouse, user=""):
+    return StockCount.objects.create(warehouse=_lookup(Warehouse, warehouse), user=user)
+
+
+@transaction.atomic
+def post_count(count_id, lines, user=""):
+    """Post a stocktake: compare each counted line with stock as it was when that shelf was counted.
+
+    Decision: the system quantity is rebuilt from the movement log up to the counter's own `counted_at`.
+    Evidence: every stock change goes through _apply, and the log total equals the stored quantity for every
+    level (checked). A snapshot at count start double-counts a delivery shelved before counting (120), live
+    stock at posting erases one booked after counting (80), and the server's entry time is the same as live
+    stock because lines arrive at posting. Differences are posted through _apply so the audit log stays complete.
+    """
+    count = StockCount.objects.select_for_update().filter(pk=count_id).first()
+    if count is None:
+        raise StoreError(f"Unknown stock count {count_id}.")
+    if count.status != "open":
+        raise StoreError(f"Count {count.pk} is already posted.")
+    now = timezone.now()
+    results = []
+    for line in lines:
+        item = _lookup(Item, line["sku"])
+        if not count.started <= line["counted_at"] <= now:
+            raise StoreError(f"{item.code}: counted_at must be between the start of the count and now.")
+        logged = StockMovement.objects.filter(item=item, warehouse=count.warehouse, created__lte=line["counted_at"])
+        system = logged.aggregate(s=Sum("quantity"))["s"] or 0
+        difference = line["quantity"] - system
+        StockCountLine.objects.create(count=count, item=item, counted=line["quantity"], counted_at=line["counted_at"],
+                                      system_quantity=system, difference=difference)
+        if difference:  # adjust_stock refuses zero, and a matching line needs no correction
+            _apply(item, count.warehouse, difference, f"stocktake #{count.pk}", user)
+        results.append({"sku": item.code, "counted": line["quantity"], "system_quantity": system, "difference": difference})
+    count.status, count.posted = "posted", now
+    count.save(update_fields=["status", "posted"])
+    return {"id": count.pk, "status": count.status, "lines": results}
 
 
 def valuation(warehouse=None):
